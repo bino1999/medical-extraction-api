@@ -7,6 +7,7 @@ const barcodeRouter       = require("./routes/barcodeRouter");
 const ivCannulaRouter     = require("./routes/ivCannula");
 const rylesPackageRouter       = require("./routes/rylesPackage");
 const catheterizationRouter    = require("./routes/catheterizationPackage");
+const genericPackageRouter     = require("./routes/genericPackage");
 
 const app = express();
 app.use(cors());
@@ -17,6 +18,7 @@ app.use("/", barcodeRouter);
 app.use("/", ivCannulaRouter);
 app.use("/", rylesPackageRouter);
 app.use("/", catheterizationRouter);
+app.use("/", genericPackageRouter);
 
 app.get("/health", (req, res) => {
   res.json({ status: "OK", message: "LlamaParse Extraction API is running" });
@@ -30,4 +32,5 @@ app.listen(PORT, () => {
   console.log(`📄 POST /iv-cannula            (form-data: file) — insertion IV cannula (PDF/JPG/PNG)`);
   console.log(`📄 POST /ryles-package         (form-data: file) — ryles tube package (PDF/JPG/PNG)`);
   console.log(`📄 POST /catherization-package (form-data: file) — catherization package (PDF/JPG/PNG)`);
+  console.log(`📄 POST /package               (form-data: file) — any generic package type (PDF/JPG/PNG)`);
 });

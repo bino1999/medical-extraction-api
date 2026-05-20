@@ -71,16 +71,11 @@ const parseGenericPackageMarkdown = (markdown) => {
     cleaned = cleaned.replace(/^```[\w]*\n?/, "").replace(/\n?```\s*$/, "");
   }
 
-  const packageInfo = { package_type: "", package_code: "" };
-  const patient     = {};
-  const sectionC    = [];
-  const sectionI    = [];
-  const sections    = cleaned.split(/^##\s+/m).filter(Boolean);
-
   const cleanUom = (val) => (/^empty$/i.test(val.trim()) ? "" : val.trim());
   const parseQty = (val) => { const n = parseInt(val); return isNaN(n) ? 0 : n; };
 
-  const extractRows = (lines, body, targetArr) => {
+  const extractRows = (lines, body) => {
+    const rows = [];
     // HTML table (v2 API)
     const trRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
     let trMatch;
@@ -89,70 +84,62 @@ const parseGenericPackageMarkdown = (markdown) => {
         decodeEntities(m[1].trim())
       );
       if (cells.length >= 4 && cells[0] && !/item\s*code/i.test(cells[0])) {
-        targetArr.push({
-          item_code:        cells[0],
-          item_description: cells[1],
-          qty:              parseQty(cells[2]),
-          uom:              cleanUom(cells[3]),
-        });
+        rows.push({ item_code: cells[0], item_description: cells[1], qty: parseQty(cells[2]), uom: cleanUom(cells[3]) });
       }
     }
-
     // Pipe table fallback
-    if (targetArr.length === 0) {
+    if (rows.length === 0) {
       lines.slice(1).forEach((line) => {
         const parts = line.split("|").map((p) => p.trim()).filter(Boolean);
-        if (
-          parts.length >= 4 &&
-          !/item\s*code/i.test(parts[0]) &&
-          !/---/.test(parts[0])
-        ) {
-          targetArr.push({
-            item_code:        parts[0],
-            item_description: decodeEntities(parts[1]),
-            qty:              parseQty(parts[2]),
-            uom:              cleanUom(parts[3]),
-          });
+        if (parts.length >= 4 && !/item\s*code/i.test(parts[0]) && !/---/.test(parts[0])) {
+          rows.push({ item_code: parts[0], item_description: decodeEntities(parts[1]), qty: parseQty(parts[2]), uom: cleanUom(parts[3]) });
         }
       });
     }
+    return rows;
   };
 
-  sections.forEach((section) => {
-    const lines       = section.trim().split("\n");
-    const sectionName = lines[0].trim().toUpperCase();
-    const body        = lines.slice(1).join("\n");
+  // Split the markdown into per-package blocks using PACKAGE INFO as the boundary
+  // Each block starts at a ## PACKAGE INFO heading
+  const rawBlocks = cleaned.split(/(?=^## PACKAGE INFO)/m).filter(Boolean);
 
-    if (sectionName === "PACKAGE INFO") {
-      lines.slice(1).forEach((line) => {
-        const match = line.match(/^-\s*(.+?):\s*(.+)/);
-        if (!match) return;
-        const key = match[1].trim().toLowerCase();
-        if (key === "package type")  packageInfo.package_type = match[2].trim();
-        if (key === "package code")  packageInfo.package_code = match[2].trim();
-      });
-      return;
-    }
+  const packages = rawBlocks.map((block) => {
+    const pkg      = { package_type: "", package_code: "", patient: null, section_c: [], section_i: [] };
+    const sections = block.split(/^##\s+/m).filter(Boolean);
 
-    if (sectionName === "PATIENT DEMOGRAPHICS" || sectionName === "PATIENT METADATA") {
-      lines.slice(1).forEach((line) => {
-        const match = line.match(/^-\s*(.+?):\s*(.+)/);
-        if (match) patient[match[1].trim()] = match[2].trim();
-      });
-      return;
-    }
+    sections.forEach((section) => {
+      const lines       = section.trim().split("\n");
+      const sectionName = lines[0].trim().toUpperCase();
+      const body        = lines.slice(1).join("\n");
 
-    if (sectionName === "SECTION C") {
-      extractRows(lines, body, sectionC);
-      return;
-    }
+      if (sectionName === "PACKAGE INFO") {
+        lines.slice(1).forEach((line) => {
+          const match = line.match(/^-\s*(.+?):\s*(.+)/);
+          if (!match) return;
+          const key = match[1].trim().toLowerCase();
+          if (key === "package type") pkg.package_type = match[2].trim();
+          if (key === "package code") pkg.package_code = match[2].trim();
+        });
+        return;
+      }
 
-    if (sectionName === "SECTION I") {
-      extractRows(lines, body, sectionI);
-    }
+      if (sectionName === "PATIENT DEMOGRAPHICS" || sectionName === "PATIENT METADATA") {
+        pkg.patient = {};
+        lines.slice(1).forEach((line) => {
+          const match = line.match(/^-\s*(.+?):\s*(.+)/);
+          if (match) pkg.patient[match[1].trim()] = match[2].trim();
+        });
+        return;
+      }
+
+      if (sectionName === "SECTION C") { pkg.section_c = extractRows(lines, body); return; }
+      if (sectionName === "SECTION I") { pkg.section_i = extractRows(lines, body); }
+    });
+
+    return pkg;
   });
 
-  return { packageInfo, patient, section_c: sectionC, section_i: sectionI };
+  return packages;
 };
 
 router.post("/package", uploadMedia.single("file"), async (req, res) => {
@@ -166,18 +153,13 @@ router.post("/package", uploadMedia.single("file"), async (req, res) => {
 
     fs.unlinkSync(req.file.path);
 
-    const { packageInfo, patient, section_c, section_i } = parseGenericPackageMarkdown(markdown);
+    const packages = parseGenericPackageMarkdown(markdown);
 
     res.json({
-      success:          true,
-      job_id:           jobId,
-      package_type:     packageInfo.package_type,
-      package_code:     packageInfo.package_code,
-      total_section_c:  section_c.length,
-      total_section_i:  section_i.length,
-      patient:          Object.keys(patient).length > 0 ? patient : null,
-      section_c,
-      section_i,
+      success:        true,
+      job_id:         jobId,
+      total_packages: packages.length,
+      packages,
       markdown,
     });
   } catch (err) {

@@ -62,7 +62,7 @@ RULES:
 4. If UOM is blank, leave it as an empty string — do NOT write "EMPTY" or any placeholder.
 5. Do NOT wrap output in code blocks or backticks.
 6. If a patient metadata field is not visible, write "N/A".
-7. Add a Confidence column (last column) to every table row: HIGH if text was clear, MEDIUM if partly legible or inferred, LOW if illegible, missing, or guessed.
+7. Add a Confidence column (last column) to every table row: HIGH if the printed text was clear and unambiguous OR if qty was counted from a single clear handwritten mark (/,✓), MEDIUM if qty was counted from 2 or more handwritten marks (//,///) OR if text was partly legible, LOW if text was illegible, missing, or guessed.
 `;
 
 const parseCathMarkdown = (markdown) => {

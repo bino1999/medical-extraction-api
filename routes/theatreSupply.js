@@ -45,7 +45,7 @@ RULES:
 5. Do NOT include the prefix code in item names
 6. Group items by prefix code, not by physical position on the page
 7. Preserve exact item names including sizes
-8. Add a Confidence column (last column) to every table row: HIGH if text was clear, MEDIUM if partly legible or inferred, LOW if illegible, missing, or guessed.
+8. Add a Confidence column (last column) to every table row: HIGH if the printed text was clear and unambiguous OR if qty was counted from a single clear handwritten mark (/,✓), MEDIUM if qty was counted from 2 or more handwritten marks (//,///) OR if text was partly legible, LOW if text was illegible, missing, or guessed.
 `;
 
 // Handles duplicate category names by merging items (renumbered sequentially).

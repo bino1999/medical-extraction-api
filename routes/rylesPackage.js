@@ -3,6 +3,7 @@ const fs               = require("fs");
 const llamaParse       = require("../lib/llamaParse");
 const { uploadMedia }  = require("../lib/multer");
 const decodeEntities   = require("../lib/decodeEntities");
+const { scoreItem, countReviews } = require("../lib/confidenceHeuristics");
 
 const router = express.Router();
 
@@ -18,9 +19,9 @@ Extract all rows into a markdown table.
 
 Output exactly:
 ## RYLES PACKAGE ITEMS
-| Item Code | Item Description | Qty | UOM |
-|-----------|-----------------|-----|-----|
-| <code> | <description> | <qty> | <uom> |
+| Item Code | Item Description | Qty | UOM | Confidence |
+|-----------|-----------------|-----|-----|------------|
+| <code> | <description> | <qty> | <uom> | HIGH/MEDIUM/LOW |
 
 PART 2 — BARCODE LABEL (if present)
 There may be a barcode sticker label attached to the document with a code and description.
@@ -28,9 +29,9 @@ Extract it as a separate section.
 
 Output exactly:
 ## BARCODE LABEL
-| Item Code | Item Description |
-|-----------|-----------------|
-| <code> | <description> |
+| Item Code | Item Description | Confidence |
+|-----------|-----------------|------------|
+| <code> | <description> | HIGH/MEDIUM/LOW |
 
 If no barcode label is present, omit this section entirely.
 
@@ -54,6 +55,7 @@ RULES:
 3. If UOM is blank, leave it as an empty string — do NOT write "EMPTY" or any placeholder.
 4. Do NOT wrap output in code blocks or backticks.
 5. If a patient metadata field is not visible, write "N/A".
+6. Add a Confidence column (last column) to every table row: HIGH if text was clear, MEDIUM if partly legible or inferred, LOW if illegible, missing, or guessed.
 `;
 
 const parseRylesMarkdown = (markdown) => {
@@ -92,26 +94,30 @@ const parseRylesMarkdown = (markdown) => {
           decodeEntities(m[1].trim())
         );
         if (cells.length >= 4 && cells[0] && !/item\s*code/i.test(cells[0]) && !/m\s*code/i.test(cells[0])) {
-          items.push({
+          const item = {
             item_code:        cells[0],
             item_description: cells[1],
             qty:              parseQty(cells[2]),
             uom:              cleanUom(cells[3]),
-          });
+          };
+          const { confidence, needs_review } = scoreItem(item, cells[4]);
+          items.push({ ...item, confidence, needs_review });
         }
       }
 
       // Pipe table fallback
       if (items.length === 0) {
         lines.slice(1).forEach((line) => {
-          const match = line.match(/^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|/);
+          const match = line.match(/^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|(?:\s*([^|]+?)\s*\|)?/);
           if (match && !/item\s*code/i.test(match[1]) && !/m\s*code/i.test(match[1]) && !/---/.test(match[1])) {
-            items.push({
+            const item = {
               item_code:        match[1].trim(),
               item_description: decodeEntities(match[2].trim()),
               qty:              parseQty(match[3]),
               uom:              cleanUom(match[4]),
-            });
+            };
+            const { confidence, needs_review } = scoreItem(item, match[5]);
+            items.push({ ...item, confidence, needs_review });
           }
         });
       }
@@ -127,19 +133,23 @@ const parseRylesMarkdown = (markdown) => {
           decodeEntities(m[1].trim())
         );
         if (cells.length >= 2 && cells[0] && !/item\s*code/i.test(cells[0])) {
-          barcodeLabels.push({ item_code: cells[0], item_description: cells[1] });
+          const item = { item_code: cells[0], item_description: cells[1] };
+          const { confidence, needs_review } = scoreItem(item, cells[2]);
+          barcodeLabels.push({ ...item, confidence, needs_review });
         }
       }
 
       // Pipe table fallback
       if (barcodeLabels.length === 0) {
         lines.slice(1).forEach((line) => {
-          const match = line.match(/^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|/);
+          const match = line.match(/^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|(?:\s*([^|]+?)\s*\|)?/);
           if (match && !/item\s*code/i.test(match[1]) && !/---/.test(match[1])) {
-            barcodeLabels.push({
+            const item = {
               item_code:        match[1].trim(),
               item_description: decodeEntities(match[2].trim()),
-            });
+            };
+            const { confidence, needs_review } = scoreItem(item, match[3]);
+            barcodeLabels.push({ ...item, confidence, needs_review });
           }
         });
       }
@@ -162,10 +172,14 @@ router.post("/ryles-package", uploadMedia.single("file"), async (req, res) => {
 
     const { patient, items, barcode_labels } = parseRylesMarkdown(markdown);
 
+    const review_count = countReviews([items, barcode_labels]);
+
     res.json({
-      success:        true,
-      job_id:         jobId,
-      total_items:    items.length,
+      success:           true,
+      job_id:            jobId,
+      confidence_source: "llama+heuristic",
+      review_count,
+      total_items:       items.length,
       patient,
       items,
       barcode_labels,

@@ -3,6 +3,7 @@ const fs               = require("fs");
 const llamaParse       = require("../lib/llamaParse");
 const { uploadMedia }  = require("../lib/multer");
 const decodeEntities   = require("../lib/decodeEntities");
+const { scoreItem }    = require("../lib/confidenceHeuristics");
 
 const router = express.Router();
 
@@ -35,9 +36,9 @@ Each block contains:
 
 Output exactly:
 ## MEDICAL SUPPLY ITEMS
-| Item Code | Item Name | Quantity |
-|-----------|-----------|----------|
-| M-CON001157 | Tegaderm IV 7 Cm X 8.5 Cm (Ref-1633) | 1 |
+| Item Code | Item Name | Quantity | Confidence |
+|-----------|-----------|----------|------------|
+| M-CON001157 | Tegaderm IV 7 Cm X 8.5 Cm (Ref-1633) | 1 | HIGH/MEDIUM/LOW |
 
 RULES:
 1. Extract EVERY barcode sticker block — do not skip any
@@ -46,6 +47,7 @@ RULES:
 4. Do NOT wrap output in code blocks or backticks
 5. Preserve exact item names including sizes, ref numbers, and parentheses
 6. If a field in Part 1 is not visible, write "N/A" for its value
+7. Add a Confidence column (last column) to every table row: HIGH if text was clear, MEDIUM if partly legible or inferred, LOW if illegible, missing, or guessed.
 `;
 
 const parseChargeSheetMarkdown = (markdown) => {
@@ -80,24 +82,34 @@ const parseChargeSheetMarkdown = (markdown) => {
           decodeEntities(m[1].trim())
         );
         if (cells.length >= 3 && cells[0] && !/item\s*code/i.test(cells[0])) {
-          items.push({
+          const item = {
             item_code: cells[0],
             item_name: cells[1],
             quantity:  parseInt(cells[2]) || 1,
-          });
+          };
+          const { confidence, needs_review } = scoreItem(
+            { item_code: item.item_code, item_description: item.item_name, quantity: item.quantity },
+            cells[3]
+          );
+          items.push({ ...item, confidence, needs_review });
         }
       }
 
       // Pipe table fallback
       if (items.length === 0) {
         lines.slice(1).forEach((line) => {
-          const match = line.match(/^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*(\d+)\s*\|/);
+          const match = line.match(/^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*(\d+)\s*\|(?:\s*([^|]+?)\s*\|)?/);
           if (match && !/item\s*code/i.test(match[1])) {
-            items.push({
+            const item = {
               item_code: match[1].trim(),
               item_name: decodeEntities(match[2].trim()),
               quantity:  parseInt(match[3]) || 1,
-            });
+            };
+            const { confidence, needs_review } = scoreItem(
+              { item_code: item.item_code, item_description: item.item_name, quantity: item.quantity },
+              match[4]
+            );
+            items.push({ ...item, confidence, needs_review });
           }
         });
       }
@@ -120,10 +132,14 @@ router.post("/barcode", uploadMedia.single("file"), async (req, res) => {
 
     const { patient, items } = parseChargeSheetMarkdown(markdown);
 
+    const review_count = items.filter((i) => i.needs_review).length;
+
     res.json({
-      success:     true,
-      job_id:      jobId,
-      total_items: items.length,
+      success:           true,
+      job_id:            jobId,
+      confidence_source: "llama+heuristic",
+      review_count,
+      total_items:       items.length,
       patient,
       items,
       markdown,

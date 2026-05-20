@@ -3,6 +3,7 @@ const fs               = require("fs");
 const llamaParse       = require("../lib/llamaParse");
 const { uploadMedia }  = require("../lib/multer");
 const decodeEntities   = require("../lib/decodeEntities");
+const { scoreItem, countReviews } = require("../lib/confidenceHeuristics");
 
 const router = express.Router();
 
@@ -32,15 +33,15 @@ If the document has an extra column (e.g. "UNIT PRICES"), ignore it.
 
 Output Section C (if present):
 ## SECTION C
-| Item Code | Item Description | Qty | UOM |
-|-----------|-----------------|-----|-----|
-| <code> | <description> | <qty> | <uom> |
+| Item Code | Item Description | Qty | UOM | Confidence |
+|-----------|-----------------|-----|-----|------------|
+| <code> | <description> | <qty> | <uom> | HIGH/MEDIUM/LOW |
 
 Output Section I (if present):
 ## SECTION I
-| Item Code | Item Description | Qty | UOM |
-|-----------|-----------------|-----|-----|
-| <code> | <description> | <qty> | <uom> |
+| Item Code | Item Description | Qty | UOM | Confidence |
+|-----------|-----------------|-----|-----|------------|
+| <code> | <description> | <qty> | <uom> | HIGH/MEDIUM/LOW |
 
 STEP 3 — Patient demographics (if present):
 Some documents have a patient info block. If found, extract: Name, ID No, Age/Gender, Adm. No, Ward, Date, MRN.
@@ -63,6 +64,7 @@ RULES:
 5. If a patient metadata field is not visible, write "N/A".
 6. If Section I is not present in the document, omit the ## SECTION I block entirely.
 7. Preserve exact item descriptions including sizes, ref numbers, and special characters.
+8. Add a Confidence column (last column) to every table row: HIGH if text was clear, MEDIUM if partly legible or inferred, LOW if illegible, missing, or guessed.
 `;
 
 const parseGenericPackageMarkdown = (markdown) => {
@@ -84,7 +86,9 @@ const parseGenericPackageMarkdown = (markdown) => {
         decodeEntities(m[1].trim())
       );
       if (cells.length >= 4 && cells[0] && !/item\s*code/i.test(cells[0])) {
-        rows.push({ item_code: cells[0], item_description: cells[1], qty: parseQty(cells[2]), uom: cleanUom(cells[3]) });
+        const item = { item_code: cells[0], item_description: cells[1], qty: parseQty(cells[2]), uom: cleanUom(cells[3]) };
+        const { confidence, needs_review } = scoreItem(item, cells[4]);
+        rows.push({ ...item, confidence, needs_review });
       }
     }
     // Pipe table fallback
@@ -92,7 +96,9 @@ const parseGenericPackageMarkdown = (markdown) => {
       lines.slice(1).forEach((line) => {
         const parts = line.split("|").map((p) => p.trim()).filter(Boolean);
         if (parts.length >= 4 && !/item\s*code/i.test(parts[0]) && !/---/.test(parts[0])) {
-          rows.push({ item_code: parts[0], item_description: decodeEntities(parts[1]), qty: parseQty(parts[2]), uom: cleanUom(parts[3]) });
+          const item = { item_code: parts[0], item_description: decodeEntities(parts[1]), qty: parseQty(parts[2]), uom: cleanUom(parts[3]) };
+          const { confidence, needs_review } = scoreItem(item, parts[4]);
+          rows.push({ ...item, confidence, needs_review });
         }
       });
     }
@@ -155,10 +161,17 @@ router.post("/package", uploadMedia.single("file"), async (req, res) => {
 
     const packages = parseGenericPackageMarkdown(markdown);
 
+    packages.forEach((pkg) => {
+      pkg.review_count = countReviews([pkg.section_c, pkg.section_i]);
+    });
+    const review_count = packages.reduce((sum, p) => sum + p.review_count, 0);
+
     res.json({
-      success:        true,
-      job_id:         jobId,
-      total_packages: packages.length,
+      success:           true,
+      job_id:            jobId,
+      confidence_source: "llama+heuristic",
+      review_count,
+      total_packages:    packages.length,
       packages,
       markdown,
     });

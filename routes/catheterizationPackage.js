@@ -3,6 +3,7 @@ const fs               = require("fs");
 const llamaParse       = require("../lib/llamaParse");
 const { uploadMedia }  = require("../lib/multer");
 const decodeEntities   = require("../lib/decodeEntities");
+const { scoreItem, countReviews } = require("../lib/confidenceHeuristics");
 
 const router = express.Router();
 
@@ -17,9 +18,9 @@ Extract all rows.
 
 Output exactly:
 ## TABLE C ITEMS
-| Item Code | Item Description | Qty | UOM |
-|-----------|-----------------|-----|-----|
-| <code> | <description> | <qty> | <uom> |
+| Item Code | Item Description | Qty | UOM | Confidence |
+|-----------|-----------------|-----|-----|------------|
+| <code> | <description> | <qty> | <uom> | HIGH/MEDIUM/LOW |
 
 PART 2 — TABLE I (second table, labelled "ITEM CODE: I")
 This table has columns: ITEM CODE, NAME (Item Description), QTY, UOM.
@@ -27,9 +28,9 @@ Extract all rows.
 
 Output exactly:
 ## TABLE I ITEMS
-| Item Code | Item Description | Qty | UOM |
-|-----------|-----------------|-----|-----|
-| <code> | <description> | <qty> | <uom> |
+| Item Code | Item Description | Qty | UOM | Confidence |
+|-----------|-----------------|-----|-----|------------|
+| <code> | <description> | <qty> | <uom> | HIGH/MEDIUM/LOW |
 
 PART 3 — BARCODE LABELS
 There are barcode sticker labels on the document. Each has a barcode, an item code below the barcode, and a description.
@@ -37,9 +38,9 @@ Some labels may have a handwritten quantity next to them (e.g. "x2", "x3") — c
 
 Output exactly:
 ## BARCODE LABELS
-| Item Code | Item Description | Qty |
-|-----------|-----------------|-----|
-| <code> | <description> | <qty> |
+| Item Code | Item Description | Qty | Confidence |
+|-----------|-----------------|-----|------------|
+| <code> | <description> | <qty> | HIGH/MEDIUM/LOW |
 
 PART 4 — PATIENT DEMOGRAPHICS
 Patient info block at the bottom. Extract: Name, ID No, Age/Gender, Adm. No, Ward, Date, MRN.
@@ -61,6 +62,7 @@ RULES:
 4. If UOM is blank, leave it as an empty string — do NOT write "EMPTY" or any placeholder.
 5. Do NOT wrap output in code blocks or backticks.
 6. If a patient metadata field is not visible, write "N/A".
+7. Add a Confidence column (last column) to every table row: HIGH if text was clear, MEDIUM if partly legible or inferred, LOW if illegible, missing, or guessed.
 `;
 
 const parseCathMarkdown = (markdown) => {
@@ -116,31 +118,29 @@ const parseCathMarkdown = (markdown) => {
     }
 
     if (sectionName === "TABLE C ITEMS") {
-      extractTableRows(lines, body, tableCItems, 4, (c) => ({
-        item_code:        c[0],
-        item_description: c[1],
-        qty:              parseQty(c[2]),
-        uom:              cleanUom(c[3]),
-      }));
+      extractTableRows(lines, body, tableCItems, 4, (c) => {
+        const item = { item_code: c[0], item_description: c[1], qty: parseQty(c[2]), uom: cleanUom(c[3]) };
+        const { confidence, needs_review } = scoreItem(item, c[4]);
+        return { ...item, confidence, needs_review };
+      });
       return;
     }
 
     if (sectionName === "TABLE I ITEMS") {
-      extractTableRows(lines, body, tableIItems, 4, (c) => ({
-        item_code:        c[0],
-        item_description: c[1],
-        qty:              parseQty(c[2]),
-        uom:              cleanUom(c[3]),
-      }));
+      extractTableRows(lines, body, tableIItems, 4, (c) => {
+        const item = { item_code: c[0], item_description: c[1], qty: parseQty(c[2]), uom: cleanUom(c[3]) };
+        const { confidence, needs_review } = scoreItem(item, c[4]);
+        return { ...item, confidence, needs_review };
+      });
       return;
     }
 
     if (sectionName === "BARCODE LABELS") {
-      extractTableRows(lines, body, barcodeLabels, 3, (c) => ({
-        item_code:        c[0],
-        item_description: c[1],
-        qty:              parseQty(c[2]) || 1,
-      }));
+      extractTableRows(lines, body, barcodeLabels, 3, (c) => {
+        const item = { item_code: c[0], item_description: c[1], qty: parseQty(c[2]) || 1 };
+        const { confidence, needs_review } = scoreItem(item, c[3]);
+        return { ...item, confidence, needs_review };
+      });
     }
   });
 
@@ -160,11 +160,15 @@ router.post("/catherization-package", uploadMedia.single("file"), async (req, re
 
     const { patient, table_c, table_i, barcode_labels } = parseCathMarkdown(markdown);
 
+    const review_count = countReviews([table_c, table_i, barcode_labels]);
+
     res.json({
-      success:             true,
-      job_id:              jobId,
-      total_table_c_items: table_c.length,
-      total_table_i_items: table_i.length,
+      success:              true,
+      job_id:               jobId,
+      confidence_source:    "llama+heuristic",
+      review_count,
+      total_table_c_items:  table_c.length,
+      total_table_i_items:  table_i.length,
       total_barcode_labels: barcode_labels.length,
       patient,
       table_c,

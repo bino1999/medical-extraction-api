@@ -3,6 +3,7 @@ const fs               = require("fs");
 const llamaParse       = require("../lib/llamaParse");
 const { uploadMedia }  = require("../lib/multer");
 const decodeEntities   = require("../lib/decodeEntities");
+const { scoreItem }    = require("../lib/confidenceHeuristics");
 
 const router = express.Router();
 
@@ -15,9 +16,9 @@ Below the main table, extract the patient metadata at the bottom into key-value 
 Output exactly in this format:
 
 ## IV CANNULA ITEMS
-| Item Code | Item Description | Qty | OUM |
-|-----------|-----------------|-----|-----|
-| <code> | <description> | <qty> | <oum> |
+| Item Code | Item Description | Qty | OUM | Confidence |
+|-----------|-----------------|-----|-----|------------|
+| <code> | <description> | <qty> | <oum> | HIGH/MEDIUM/LOW |
 
 ## PATIENT DEMOGRAPHICS
 - Name: <value>
@@ -34,6 +35,7 @@ RULES:
 3. If the OUM column is blank or empty, leave it as an empty string — do NOT write "EMPTY" or any placeholder.
 4. Do NOT wrap output in code blocks or backticks.
 5. If a patient metadata field is not visible, write "N/A".
+6. Add a Confidence column (last column) to every table row: HIGH if text was clear, MEDIUM if partly legible or inferred, LOW if illegible, missing, or guessed.
 `;
 
 const parseIvCannulaMarkdown = (markdown) => {
@@ -71,26 +73,30 @@ const parseIvCannulaMarkdown = (markdown) => {
           decodeEntities(m[1].trim())
         );
         if (cells.length >= 4 && cells[0] && !/item\s*code/i.test(cells[0])) {
-          items.push({
+          const item = {
             item_code:        cells[0],
             item_description: cells[1],
             qty:              parseQty(cells[2]),
             oum:              cleanOum(cells[3]),
-          });
+          };
+          const { confidence, needs_review } = scoreItem(item, cells[4]);
+          items.push({ ...item, confidence, needs_review });
         }
       }
 
       // Pipe table fallback
       if (items.length === 0) {
         lines.slice(1).forEach((line) => {
-          const match = line.match(/^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|/);
+          const match = line.match(/^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|(?:\s*([^|]+?)\s*\|)?/);
           if (match && !/item\s*code/i.test(match[1]) && !/---/.test(match[1])) {
-            items.push({
+            const item = {
               item_code:        match[1].trim(),
               item_description: decodeEntities(match[2].trim()),
               qty:              parseQty(match[3]),
               oum:              cleanOum(match[4]),
-            });
+            };
+            const { confidence, needs_review } = scoreItem(item, match[5]);
+            items.push({ ...item, confidence, needs_review });
           }
         });
       }
@@ -113,10 +119,14 @@ router.post("/iv-cannula", uploadMedia.single("file"), async (req, res) => {
 
     const { patient, items } = parseIvCannulaMarkdown(markdown);
 
+    const review_count = items.filter((i) => i.needs_review).length;
+
     res.json({
-      success:     true,
-      job_id:      jobId,
-      total_items: items.length,
+      success:           true,
+      job_id:            jobId,
+      confidence_source: "llama+heuristic",
+      review_count,
+      total_items:       items.length,
       patient,
       items,
       markdown,

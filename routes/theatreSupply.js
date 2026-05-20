@@ -1,8 +1,9 @@
-const express       = require("express");
-const fs            = require("fs");
-const llamaParse    = require("../lib/llamaParse");
-const { uploadPdf } = require("../lib/multer");
+const express        = require("express");
+const fs             = require("fs");
+const llamaParse     = require("../lib/llamaParse");
+const { uploadPdf }  = require("../lib/multer");
 const decodeEntities = require("../lib/decodeEntities");
+const { scoreItem }  = require("../lib/confidenceHeuristics");
 
 const router = express.Router();
 
@@ -25,14 +26,14 @@ DOCUMENT STRUCTURE:
 REQUIRED OUTPUT FORMAT (follow exactly):
 
 ## SURGICAL SUPPLIES
-| No. | Item Name | Quantity |
-|-----|-----------|----------|
-| 1   | Patient's Cap | 0 |
+| No. | Item Name | Quantity | Confidence |
+|-----|-----------|----------|------------|
+| 1   | Patient's Cap | 0 | HIGH |
 
 ## DRESSING / MISCELLANEOUS
-| No. | Item Name | Quantity |
-|-----|-----------|----------|
-| 1   | Linen Pack | 0 |
+| No. | Item Name | Quantity | Confidence |
+|-----|-----------|----------|------------|
+| 1   | Linen Pack | 0 | HIGH |
 
 (continue for every category in this order: SURGICAL SUPPLIES, DRESSING / MISCELLANEOUS, SUTURES / CLIPS / STAPLER, SPECIMEN, DRUGS, WRAPPERS, SOLUTIONS / CREAM, RECOVERY ROOM)
 
@@ -44,6 +45,7 @@ RULES:
 5. Do NOT include the prefix code in item names
 6. Group items by prefix code, not by physical position on the page
 7. Preserve exact item names including sizes
+8. Add a Confidence column (last column) to every table row: HIGH if text was clear, MEDIUM if partly legible or inferred, LOW if illegible, missing, or guessed.
 `;
 
 // Handles duplicate category names by merging items (renumbered sequentially).
@@ -68,24 +70,28 @@ const parseMarkdownToJSON = (markdown) => {
     while ((trMatch = trRegex.exec(sectionText)) !== null) {
       const cells = [...trMatch[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map((m) => m[1].trim());
       if (cells.length >= 3 && /^\d+$/.test(cells[0])) {
-        items.push({
+        const item = {
           no:       parseInt(cells[0]),
           item:     decodeEntities(cells[1]),
           quantity: parseInt(cells[2]) || 0,
-        });
+        };
+        const { confidence, needs_review } = scoreItem(item, cells[3]);
+        items.push({ ...item, confidence, needs_review });
       }
     }
 
     // Pipe table format fallback
     if (items.length === 0) {
       lines.forEach((line) => {
-        const match = line.match(/^\|\s*(\d+)\s*\|\s*(.+?)\s*\|\s*(\d+)\s*\|/);
+        const match = line.match(/^\|\s*(\d+)\s*\|\s*(.+?)\s*\|\s*(\d+)\s*\|(?:\s*([^|]*?)\s*\|)?/);
         if (match) {
-          items.push({
+          const item = {
             no:       parseInt(match[1]),
             item:     decodeEntities(match[2].trim()),
             quantity: parseInt(match[3]),
-          });
+          };
+          const { confidence, needs_review } = scoreItem(item, match[4]);
+          items.push({ ...item, confidence, needs_review });
         }
       });
     }
@@ -116,14 +122,18 @@ router.post("/extract", uploadPdf.single("pdf"), async (req, res) => {
 
     fs.unlinkSync(req.file.path);
 
-    const jsonResult = parseMarkdownToJSON(markdown);
+    const jsonResult   = parseMarkdownToJSON(markdown);
+    const allItems     = Object.values(jsonResult).flat();
+    const review_count = allItems.filter((i) => i.needs_review).length;
 
     res.json({
-      success:          true,
-      job_id:           jobId,
-      total_categories: Object.keys(jsonResult).length,
-      total_items:      Object.values(jsonResult).flat().length,
-      data:             jsonResult,
+      success:           true,
+      job_id:            jobId,
+      confidence_source: "llama+heuristic",
+      review_count,
+      total_categories:  Object.keys(jsonResult).length,
+      total_items:       allItems.length,
+      data:              jsonResult,
       markdown,
     });
   } catch (err) {

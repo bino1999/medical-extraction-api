@@ -4,6 +4,7 @@ const llamaParse       = require("../lib/llamaParse");
 const { uploadMedia }  = require("../lib/multer");
 const decodeEntities   = require("../lib/decodeEntities");
 const { scoreItem }    = require("../lib/confidenceHeuristics");
+const redactPatient    = require("../lib/patientRedactor");
 
 const router = express.Router();
 
@@ -27,19 +28,6 @@ Output exactly:
 |-----------|-----------------|-----|-----|------------|
 | <code> | <description> | <qty> | <oum> | HIGH/MEDIUM/LOW |
 
-STEP 3 — Patient Demographics (only if a patient info block is present)
-If there is a patient info block, extract: Name, ID No, Age/Gender, Adm. No, Ward, Date, MRN.
-
-Output (only if present):
-## PATIENT DEMOGRAPHICS
-- Name: <value>
-- ID No: <value>
-- Age/Gender: <value>
-- Adm. No: <value>
-- Ward: <value>
-- Date: <value>
-- MRN: <value>
-
 RULES:
 1. Extract ALL rows — use 0 for blank Qty.
 2. Handwritten slash marks in Qty: count the number of marks (one "/" = 1, "//" = 2, "///" = 3). A tick or checkmark "✓" = 1.
@@ -62,7 +50,6 @@ const parseIvInfusionMarkdown = (markdown) => {
 
   let packageType = "";
   let packageCode = "";
-  let patient     = null;
   const items     = [];
 
   const sections = cleaned.split(/^##\s+/m).filter(Boolean);
@@ -79,15 +66,6 @@ const parseIvInfusionMarkdown = (markdown) => {
         const key = match[1].trim().toLowerCase();
         if (key === "package type") packageType = match[2].trim();
         if (key === "package code") packageCode = match[2].trim();
-      });
-      return;
-    }
-
-    if (sectionName === "PATIENT DEMOGRAPHICS" || sectionName === "PATIENT METADATA") {
-      patient = {};
-      lines.slice(1).forEach((line) => {
-        const match = line.match(/^-\s*(.+?):\s*(.+)/);
-        if (match) patient[match[1].trim()] = match[2].trim();
       });
       return;
     }
@@ -131,7 +109,7 @@ const parseIvInfusionMarkdown = (markdown) => {
     }
   });
 
-  return { packageType, packageCode, patient, items };
+  return { packageType, packageCode, items };
 };
 
 router.post("/iv-infusion-package", uploadMedia.single("file"), async (req, res) => {
@@ -140,12 +118,18 @@ router.post("/iv-infusion-package", uploadMedia.single("file"), async (req, res)
   }
 
   try {
-    const fileBuffer          = fs.readFileSync(req.file.path);
-    const { jobId, markdown } = await llamaParse(fileBuffer, req.file.originalname, req.file.mimetype, IV_INFUSION_PROMPT);
+    const fileBuffer = fs.readFileSync(req.file.path);
+
+    const { patientData, redactedBuffer, redactedMimeType } =
+      await redactPatient(fileBuffer, req.file.mimetype);
+
+    const { jobId, markdown } = await llamaParse(
+      redactedBuffer, req.file.originalname, redactedMimeType, IV_INFUSION_PROMPT
+    );
 
     fs.unlinkSync(req.file.path);
 
-    const { packageType, packageCode, patient, items } = parseIvInfusionMarkdown(markdown);
+    const { packageType, packageCode, items } = parseIvInfusionMarkdown(markdown);
 
     const review_count = items.filter((i) => i.needs_review).length;
 
@@ -157,7 +141,7 @@ router.post("/iv-infusion-package", uploadMedia.single("file"), async (req, res)
       package_type:      packageType,
       package_code:      packageCode,
       total_items:       items.length,
-      patient,
+      patient:           patientData,
       items,
       markdown,
     });

@@ -4,6 +4,7 @@ const llamaParse       = require("../lib/llamaParse");
 const { uploadMedia }  = require("../lib/multer");
 const decodeEntities   = require("../lib/decodeEntities");
 const { scoreItem, countReviews } = require("../lib/confidenceHeuristics");
+const redactPatient    = require("../lib/patientRedactor");
 
 const router = express.Router();
 
@@ -42,19 +43,6 @@ Output Section I (if present):
 | Item Code | Item Description | Qty | UOM | Confidence |
 |-----------|-----------------|-----|-----|------------|
 | <code> | <description> | <qty> | <uom> | HIGH/MEDIUM/LOW |
-
-STEP 3 — Patient demographics (if present):
-Some documents have a patient info block. If found, extract: Name, ID No, Age/Gender, Adm. No, Ward, Date, MRN.
-
-Output (only if patient info is present):
-## PATIENT DEMOGRAPHICS
-- Name: <value>
-- ID No: <value>
-- Age/Gender: <value>
-- Adm. No: <value>
-- Ward: <value>
-- Date: <value>
-- MRN: <value>
 
 RULES:
 1. Extract ALL rows — use 0 for blank Qty.
@@ -129,15 +117,6 @@ const parseGenericPackageMarkdown = (markdown) => {
         return;
       }
 
-      if (sectionName === "PATIENT DEMOGRAPHICS" || sectionName === "PATIENT METADATA") {
-        pkg.patient = {};
-        lines.slice(1).forEach((line) => {
-          const match = line.match(/^-\s*(.+?):\s*(.+)/);
-          if (match) pkg.patient[match[1].trim()] = match[2].trim();
-        });
-        return;
-      }
-
       if (sectionName === "SECTION C") { pkg.section_c = extractRows(lines, body); return; }
       if (sectionName === "SECTION I") { pkg.section_i = extractRows(lines, body); }
     });
@@ -154,12 +133,21 @@ router.post("/package", uploadMedia.single("file"), async (req, res) => {
   }
 
   try {
-    const fileBuffer          = fs.readFileSync(req.file.path);
-    const { jobId, markdown } = await llamaParse(fileBuffer, req.file.originalname, req.file.mimetype, GENERIC_PACKAGE_PROMPT);
+    const fileBuffer = fs.readFileSync(req.file.path);
+
+    const { patientData, redactedBuffer, redactedMimeType } =
+      await redactPatient(fileBuffer, req.file.mimetype);
+
+    const { jobId, markdown } = await llamaParse(
+      redactedBuffer, req.file.originalname, redactedMimeType, GENERIC_PACKAGE_PROMPT
+    );
 
     fs.unlinkSync(req.file.path);
 
     const packages = parseGenericPackageMarkdown(markdown);
+
+    // Attach patient data (from local OCR) to every package
+    packages.forEach((pkg) => { pkg.patient = patientData; });
 
     packages.forEach((pkg) => {
       pkg.review_count = countReviews([pkg.section_c, pkg.section_i]);

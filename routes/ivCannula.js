@@ -4,6 +4,7 @@ const llamaParse       = require("../lib/llamaParse");
 const { uploadMedia }  = require("../lib/multer");
 const decodeEntities   = require("../lib/decodeEntities");
 const { scoreItem }    = require("../lib/confidenceHeuristics");
+const redactPatient    = require("../lib/patientRedactor");
 
 const router = express.Router();
 
@@ -11,7 +12,6 @@ const IV_CANNULA_PROMPT = `
 Extract the printed data from this medical document into a clean Markdown table.
 The table must contain these exact column headers: Item Code, Item Description, Qty, and OUM.
 Include the handwritten tally marks/slashes in the 'Qty' column as a number count (e.g., '/' or '\\' equals 1, '//' equals 2).
-Below the main table, extract the patient metadata at the bottom into key-value pairs (Name, ID No, Age/Gender, Adm No, Ward, Date, MRN).
 
 Output exactly in this format:
 
@@ -19,15 +19,6 @@ Output exactly in this format:
 | Item Code | Item Description | Qty | OUM | Confidence |
 |-----------|-----------------|-----|-----|------------|
 | <code> | <description> | <qty> | <oum> | HIGH/MEDIUM/LOW |
-
-## PATIENT DEMOGRAPHICS
-- Name: <value>
-- ID No: <value>
-- Age/Gender: <value>
-- Adm No: <value>
-- Ward: <value>
-- Date: <value>
-- MRN: <value>
 
 RULES:
 1. Extract ALL rows from the table — including rows where the Qty column is blank. Use 0 for blank Qty.
@@ -44,7 +35,6 @@ const parseIvCannulaMarkdown = (markdown) => {
     cleaned = cleaned.replace(/^```[\w]*\n?/, "").replace(/\n?```\s*$/, "");
   }
 
-  const patient  = {};
   const items    = [];
   const sections = cleaned.split(/^##\s+/m).filter(Boolean);
 
@@ -52,14 +42,6 @@ const parseIvCannulaMarkdown = (markdown) => {
     const lines       = section.trim().split("\n");
     const sectionName = lines[0].trim().toUpperCase();
     const body        = lines.slice(1).join("\n");
-
-    if (sectionName === "PATIENT DEMOGRAPHICS" || sectionName === "PATIENT METADATA") {
-      lines.slice(1).forEach((line) => {
-        const match = line.match(/^-\s*(.+?):\s*(.+)/);
-        if (match) patient[match[1].trim()] = match[2].trim();
-      });
-      return;
-    }
 
     if (sectionName === "IV CANNULA ITEMS") {
       const cleanOum = (val) => (/^empty$/i.test(val.trim()) ? "" : val.trim());
@@ -103,7 +85,7 @@ const parseIvCannulaMarkdown = (markdown) => {
     }
   });
 
-  return { patient, items };
+  return { items };
 };
 
 router.post("/iv-cannula", uploadMedia.single("file"), async (req, res) => {
@@ -112,12 +94,18 @@ router.post("/iv-cannula", uploadMedia.single("file"), async (req, res) => {
   }
 
   try {
-    const fileBuffer          = fs.readFileSync(req.file.path);
-    const { jobId, markdown } = await llamaParse(fileBuffer, req.file.originalname, req.file.mimetype, IV_CANNULA_PROMPT);
+    const fileBuffer = fs.readFileSync(req.file.path);
+
+    const { patientData, redactedBuffer, redactedMimeType } =
+      await redactPatient(fileBuffer, req.file.mimetype);
+
+    const { jobId, markdown } = await llamaParse(
+      redactedBuffer, req.file.originalname, redactedMimeType, IV_CANNULA_PROMPT
+    );
 
     fs.unlinkSync(req.file.path);
 
-    const { patient, items } = parseIvCannulaMarkdown(markdown);
+    const { items } = parseIvCannulaMarkdown(markdown);
 
     const review_count = items.filter((i) => i.needs_review).length;
 
@@ -127,7 +115,7 @@ router.post("/iv-cannula", uploadMedia.single("file"), async (req, res) => {
       confidence_source: "llama+heuristic",
       review_count,
       total_items:       items.length,
-      patient,
+      patient:           patientData,
       items,
       markdown,
     });

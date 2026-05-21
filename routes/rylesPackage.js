@@ -4,6 +4,7 @@ const llamaParse       = require("../lib/llamaParse");
 const { uploadMedia }  = require("../lib/multer");
 const decodeEntities   = require("../lib/decodeEntities");
 const { scoreItem, countReviews } = require("../lib/confidenceHeuristics");
+const redactPatient    = require("../lib/patientRedactor");
 
 const router = express.Router();
 
@@ -35,20 +36,6 @@ Output exactly:
 
 If no barcode label is present, omit this section entirely.
 
-PART 3 — PATIENT DEMOGRAPHICS
-Patient info block (may appear on the left or bottom). Extract these fields:
-Name, ID No, Age/Gender, Adm. No, Ward, Date, MRN.
-
-Output exactly:
-## PATIENT DEMOGRAPHICS
-- Name: <value>
-- ID No: <value>
-- Age/Gender: <value>
-- Adm. No: <value>
-- Ward: <value>
-- Date: <value>
-- MRN: <value>
-
 RULES:
 1. Extract ALL rows from the item table — use 0 for blank Qty.
 2. Count handwritten slash marks for Qty (one slash "/" = 1, two slashes = 2).
@@ -64,7 +51,6 @@ const parseRylesMarkdown = (markdown) => {
     cleaned = cleaned.replace(/^```[\w]*\n?/, "").replace(/\n?```\s*$/, "");
   }
 
-  const patient       = {};
   const items         = [];
   const barcodeLabels = [];
   const sections      = cleaned.split(/^##\s+/m).filter(Boolean);
@@ -76,14 +62,6 @@ const parseRylesMarkdown = (markdown) => {
     const lines       = section.trim().split("\n");
     const sectionName = lines[0].trim().toUpperCase();
     const body        = lines.slice(1).join("\n");
-
-    if (sectionName === "PATIENT DEMOGRAPHICS" || sectionName === "PATIENT METADATA") {
-      lines.slice(1).forEach((line) => {
-        const match = line.match(/^-\s*(.+?):\s*(.+)/);
-        if (match) patient[match[1].trim()] = match[2].trim();
-      });
-      return;
-    }
 
     if (sectionName === "RYLES PACKAGE ITEMS") {
       // HTML table (v2 API)
@@ -156,7 +134,7 @@ const parseRylesMarkdown = (markdown) => {
     }
   });
 
-  return { patient, items, barcode_labels: barcodeLabels };
+  return { items, barcode_labels: barcodeLabels };
 };
 
 router.post("/ryles-package", uploadMedia.single("file"), async (req, res) => {
@@ -165,12 +143,18 @@ router.post("/ryles-package", uploadMedia.single("file"), async (req, res) => {
   }
 
   try {
-    const fileBuffer          = fs.readFileSync(req.file.path);
-    const { jobId, markdown } = await llamaParse(fileBuffer, req.file.originalname, req.file.mimetype, RYLES_PACKAGE_PROMPT);
+    const fileBuffer = fs.readFileSync(req.file.path);
+
+    const { patientData, redactedBuffer, redactedMimeType } =
+      await redactPatient(fileBuffer, req.file.mimetype);
+
+    const { jobId, markdown } = await llamaParse(
+      redactedBuffer, req.file.originalname, redactedMimeType, RYLES_PACKAGE_PROMPT
+    );
 
     fs.unlinkSync(req.file.path);
 
-    const { patient, items, barcode_labels } = parseRylesMarkdown(markdown);
+    const { items, barcode_labels } = parseRylesMarkdown(markdown);
 
     const review_count = countReviews([items, barcode_labels]);
 
@@ -180,7 +164,7 @@ router.post("/ryles-package", uploadMedia.single("file"), async (req, res) => {
       confidence_source: "llama+heuristic",
       review_count,
       total_items:       items.length,
-      patient,
+      patient:           patientData,
       items,
       barcode_labels,
       markdown,

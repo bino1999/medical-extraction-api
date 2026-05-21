@@ -4,6 +4,7 @@ const llamaParse       = require("../lib/llamaParse");
 const { uploadMedia }  = require("../lib/multer");
 const decodeEntities   = require("../lib/decodeEntities");
 const { scoreItem, countReviews } = require("../lib/confidenceHeuristics");
+const redactPatient    = require("../lib/patientRedactor");
 
 const router = express.Router();
 
@@ -42,19 +43,6 @@ Output exactly:
 |-----------|-----------------|-----|------------|
 | <code> | <description> | <qty> | HIGH/MEDIUM/LOW |
 
-PART 4 — PATIENT DEMOGRAPHICS
-Patient info block at the bottom. Extract: Name, ID No, Age/Gender, Adm. No, Ward, Date, MRN.
-
-Output exactly:
-## PATIENT DEMOGRAPHICS
-- Name: <value>
-- ID No: <value>
-- Age/Gender: <value>
-- Adm. No: <value>
-- Ward: <value>
-- Date: <value>
-- MRN: <value>
-
 RULES:
 1. Extract ALL rows from both tables — use 0 for blank Qty.
 2. Count handwritten slash marks for Qty (one slash "/" = 1, two slashes = 2, etc).
@@ -71,7 +59,6 @@ const parseCathMarkdown = (markdown) => {
     cleaned = cleaned.replace(/^```[\w]*\n?/, "").replace(/\n?```\s*$/, "");
   }
 
-  const patient       = {};
   const tableCItems   = [];
   const tableIItems   = [];
   const barcodeLabels = [];
@@ -109,14 +96,6 @@ const parseCathMarkdown = (markdown) => {
     const sectionName = lines[0].trim().toUpperCase();
     const body        = lines.slice(1).join("\n");
 
-    if (sectionName === "PATIENT DEMOGRAPHICS" || sectionName === "PATIENT METADATA") {
-      lines.slice(1).forEach((line) => {
-        const match = line.match(/^-\s*(.+?):\s*(.+)/);
-        if (match) patient[match[1].trim()] = match[2].trim();
-      });
-      return;
-    }
-
     if (sectionName === "TABLE C ITEMS") {
       extractTableRows(lines, body, tableCItems, 4, (c) => {
         const item = { item_code: c[0], item_description: c[1], qty: parseQty(c[2]), uom: cleanUom(c[3]) };
@@ -144,7 +123,7 @@ const parseCathMarkdown = (markdown) => {
     }
   });
 
-  return { patient, table_c: tableCItems, table_i: tableIItems, barcode_labels: barcodeLabels };
+  return { table_c: tableCItems, table_i: tableIItems, barcode_labels: barcodeLabels };
 };
 
 router.post("/catherization-package", uploadMedia.single("file"), async (req, res) => {
@@ -153,12 +132,18 @@ router.post("/catherization-package", uploadMedia.single("file"), async (req, re
   }
 
   try {
-    const fileBuffer          = fs.readFileSync(req.file.path);
-    const { jobId, markdown } = await llamaParse(fileBuffer, req.file.originalname, req.file.mimetype, CATH_PACKAGE_PROMPT);
+    const fileBuffer = fs.readFileSync(req.file.path);
+
+    const { patientData, redactedBuffer, redactedMimeType } =
+      await redactPatient(fileBuffer, req.file.mimetype);
+
+    const { jobId, markdown } = await llamaParse(
+      redactedBuffer, req.file.originalname, redactedMimeType, CATH_PACKAGE_PROMPT
+    );
 
     fs.unlinkSync(req.file.path);
 
-    const { patient, table_c, table_i, barcode_labels } = parseCathMarkdown(markdown);
+    const { table_c, table_i, barcode_labels } = parseCathMarkdown(markdown);
 
     const review_count = countReviews([table_c, table_i, barcode_labels]);
 
@@ -170,7 +155,7 @@ router.post("/catherization-package", uploadMedia.single("file"), async (req, re
       total_table_c_items:  table_c.length,
       total_table_i_items:  table_i.length,
       total_barcode_labels: barcode_labels.length,
-      patient,
+      patient:              patientData,
       table_c,
       table_i,
       barcode_labels,

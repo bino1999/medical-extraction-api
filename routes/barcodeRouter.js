@@ -4,30 +4,15 @@ const llamaParse       = require("../lib/llamaParse");
 const { uploadMedia }  = require("../lib/multer");
 const decodeEntities   = require("../lib/decodeEntities");
 const { scoreItem }    = require("../lib/confidenceHeuristics");
+const redactPatient    = require("../lib/patientRedactor");
 
 const router = express.Router();
 
 const CHARGE_SHEET_PROMPT = `
 You are extracting data from a scanned hospital "PATIENT BLANK CHARGE SHEET".
 
-The document has two parts:
-
-PART 1 — PATIENT DEMOGRAPHICS
-At the very top there is a patient info header block. Extract these fields:
-Name, ID No, Age/Gender, Adm. No, Ward, Date, MRN.
-
-Output exactly:
-## PATIENT DEMOGRAPHICS
-- Name: <value>
-- ID No: <value>
-- Age/Gender: <value>
-- Adm. No: <value>
-- Ward: <value>
-- Date: <value>
-- MRN: <value>
-
-PART 2 — MEDICAL SUPPLY ITEMS
-Below the header there are barcode sticker blocks arranged in a grid.
+MEDICAL SUPPLY ITEMS
+There are barcode sticker blocks arranged in a grid.
 Each block contains:
 - A barcode image
 - An item code printed directly below the barcode (alphanumeric, e.g. M-CON001157, MED001078)
@@ -56,7 +41,6 @@ const parseChargeSheetMarkdown = (markdown) => {
     cleaned = cleaned.replace(/^```[\w]*\n?/, "").replace(/\n?```\s*$/, "");
   }
 
-  const patient  = {};
   const items    = [];
   const sections = cleaned.split(/^##\s+/m).filter(Boolean);
 
@@ -64,14 +48,6 @@ const parseChargeSheetMarkdown = (markdown) => {
     const lines       = section.trim().split("\n");
     const sectionName = lines[0].trim().toUpperCase();
     const body        = lines.slice(1).join("\n");
-
-    if (sectionName === "PATIENT DEMOGRAPHICS") {
-      lines.slice(1).forEach((line) => {
-        const match = line.match(/^-\s*(.+?):\s*(.+)/);
-        if (match) patient[match[1].trim()] = match[2].trim();
-      });
-      return;
-    }
 
     if (sectionName === "MEDICAL SUPPLY ITEMS") {
       // HTML table (v2 API)
@@ -116,7 +92,7 @@ const parseChargeSheetMarkdown = (markdown) => {
     }
   });
 
-  return { patient, items };
+  return { items };
 };
 
 router.post("/barcode", uploadMedia.single("file"), async (req, res) => {
@@ -125,12 +101,18 @@ router.post("/barcode", uploadMedia.single("file"), async (req, res) => {
   }
 
   try {
-    const fileBuffer          = fs.readFileSync(req.file.path);
-    const { jobId, markdown } = await llamaParse(fileBuffer, req.file.originalname, req.file.mimetype, CHARGE_SHEET_PROMPT);
+    const fileBuffer = fs.readFileSync(req.file.path);
+
+    const { patientData, redactedBuffer, redactedMimeType } =
+      await redactPatient(fileBuffer, req.file.mimetype);
+
+    const { jobId, markdown } = await llamaParse(
+      redactedBuffer, req.file.originalname, redactedMimeType, CHARGE_SHEET_PROMPT
+    );
 
     fs.unlinkSync(req.file.path);
 
-    const { patient, items } = parseChargeSheetMarkdown(markdown);
+    const { items } = parseChargeSheetMarkdown(markdown);
 
     const review_count = items.filter((i) => i.needs_review).length;
 
@@ -140,7 +122,7 @@ router.post("/barcode", uploadMedia.single("file"), async (req, res) => {
       confidence_source: "llama+heuristic",
       review_count,
       total_items:       items.length,
-      patient,
+      patient:           patientData,
       items,
       markdown,
     });
